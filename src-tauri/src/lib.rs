@@ -347,9 +347,20 @@ pub fn run() {
                     let handle = app.handle().clone();
                     std::thread::spawn(move || {
                         match parsehub_probe::probe(&handle, &url) {
-                            Ok(o) => println!("PROBE_OK\ttitle={}\tname={}\turl={}", o.title, o.name, o.video_url),
+                            Ok(o) => {
+                                let media = match o.kind {
+                                    parsehub_probe::ProbeKind::Video(u) => u,
+                                    parsehub_probe::ProbeKind::Images(items) => {
+                                        format!("[{} 张图片] {}", items.len(), items[0].url)
+                                    }
+                                };
+                                println!("PROBE_OK\ttitle={}\tname={}\turl={media}", o.title, o.name)
+                            }
                             Err(e) => println!("PROBE_ERR\t{e}"),
                         }
+                        // exit(0) 不走正常收尾，管道输出可能滞留缓冲区，显式冲刷
+                        use std::io::Write;
+                        let _ = std::io::stdout().flush();
                         std::process::exit(0);
                     });
                     return Ok(());

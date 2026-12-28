@@ -18,11 +18,41 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// 单个媒体条目（图片或视频直链）
+#[derive(Clone)]
+pub struct MediaItem {
+    pub url: String,
+    pub ext: String,
+    pub backup_urls: Vec<String>,
+    /// 实况照片（LivePhoto）的视频轨直链；普通媒体无此字段
+    pub video_url: Option<String>,
+    pub video_ext: Option<String>,
+}
+
+/// 探针结果的帖子形态：单视频（仍交 yt-dlp 下载）或图片列表（直链下载）
+pub enum ProbeKind {
+    Video(String),
+    Images(Vec<MediaItem>),
+}
+
 pub struct ProbeOutcome {
     pub title: String,
     /// ParseHub 清洗过的文件安全名（可直接用作下载文件名）
     pub name: String,
-    pub video_url: String,
+    pub kind: ProbeKind,
+}
+
+#[derive(Deserialize)]
+struct ReportMedia {
+    url: String,
+    #[serde(default)]
+    ext: String,
+    #[serde(default)]
+    backup_urls: Vec<String>,
+    #[serde(default)]
+    video_url: Option<String>,
+    #[serde(default)]
+    video_ext: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -32,8 +62,11 @@ struct Report {
     title: String,
     #[serde(default)]
     name: String,
+    /// 帖子类型（video/image/multimedia/...），来自 ParseHub PostType
     #[serde(default)]
-    video_url: String,
+    r#type: String,
+    #[serde(default)]
+    media: Vec<ReportMedia>,
     #[serde(default)]
     error: String,
 }
@@ -111,11 +144,29 @@ pub fn probe(app: &AppHandle, url: &str) -> Result<ProbeOutcome, String> {
     let report: Report = serde_json::from_str(line.trim())
         .map_err(|e| format!("解析引擎输出异常: {e}"))?;
 
-    if report.ok && !report.video_url.is_empty() {
+    if report.ok && !report.media.is_empty() {
+        // image/multimedia 走图片直链下载；单视频保持 yt-dlp 通道
+        let kind = if report.r#type == "video" || (report.r#type.is_empty() && report.media.len() == 1) {
+            ProbeKind::Video(report.media[0].url.clone())
+        } else {
+            ProbeKind::Images(
+                report
+                    .media
+                    .into_iter()
+                    .map(|m| MediaItem {
+                        url: m.url,
+                        ext: if m.ext.is_empty() { "jpg".into() } else { m.ext },
+                        backup_urls: m.backup_urls,
+                        video_url: m.video_url,
+                        video_ext: m.video_ext,
+                    })
+                    .collect(),
+            )
+        };
         Ok(ProbeOutcome {
             title: if report.title.is_empty() { url.into() } else { report.title },
             name: report.name,
-            video_url: report.video_url,
+            kind,
         })
     } else {
         Err(if report.error.is_empty() { "解析失败".into() } else { report.error })

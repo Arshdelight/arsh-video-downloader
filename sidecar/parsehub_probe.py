@@ -2,7 +2,7 @@
 """ArshVideoDownloader 解析 sidecar。
 
 用法: parsehub-probe.exe <url>
-输出: stdout 单行 JSON —— {"ok": true, "platform": ..., "title": ..., "video_url": ...}
+输出: stdout 单行 JSON —— {"ok": true, "platform": ..., "type": ..., "title": ..., "media": [{url, ext, ...}]}
       失败时 {"ok": false, "error": "..."}
 
 基于 ParseHub (https://github.com/z-mio/ParseHub, MIT)，
@@ -53,9 +53,27 @@ def main() -> None:
 
         result = ParseHub().parse_sync(url)
         data = result.to_dict()
-        media = data.get("media") or {}
-        video_url = media.get("url")
-        if not video_url:
+
+        # media 可能是单个 dict（视频）或 list（图集/图文），统一输出为列表，
+        # 帖子类型由 type 字段（video/image/multimedia/...）区分
+        media = data.get("media")
+        if isinstance(media, dict):
+            media = [media]
+        items = []
+        for m in media or []:
+            if not m.get("url"):
+                continue
+            item = {
+                "url": m["url"],
+                "ext": m.get("ext") or "jpg",
+                "backup_urls": m.get("backup_urls") or [],
+            }
+            if m.get("video_url"):
+                # 实况照片（LivePhoto）：静态图 + 短视频双轨
+                item["video_url"] = m["video_url"]
+                item["video_ext"] = m.get("video_ext") or "mp4"
+            items.append(item)
+        if not items:
             json.dump(
                 {"ok": False, "error": "未从页面解析到媒体直链"},
                 sys.stdout,
@@ -66,10 +84,10 @@ def main() -> None:
             {
                 "ok": True,
                 "platform": data.get("platform", ""),
+                "type": data.get("type") or "video",
                 "title": data.get("title") or data.get("raw_url") or url,
                 "name": data.get("name") or "",
-                "video_url": video_url,
-                "ext": media.get("ext"),
+                "media": items,
                 "raw_url": data.get("raw_url"),
             },
             sys.stdout,

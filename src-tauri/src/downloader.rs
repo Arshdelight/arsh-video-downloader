@@ -1,12 +1,15 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
+
+use crate::parsehub_probe::{MediaItem, ProbeKind};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -216,7 +219,7 @@ impl Downloader {
             }
             let ext_ok = matches!(
                 p.extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref(),
-                Some("mp4" | "mkv" | "webm" | "mov" | "m4a" | "mp3")
+                Some("mp4" | "mkv" | "webm" | "mov" | "m4a" | "mp3" | "jpg" | "jpeg" | "png" | "webp")
             );
             if !ext_ok {
                 continue;
@@ -435,8 +438,10 @@ impl Downloader {
         };
 
         // 抖音：yt-dlp 的提取器无法过抖音风控（detail API 强制 a_bogus 签名，cookie 无关），
-        // 走 ParseHub 解析 sidecar（上游库维护签名）拿直链，yt-dlp 只负责纯下载
+        // 走 ParseHub 解析 sidecar（上游库维护签名）拿直链。视频仍交 yt-dlp 下载，
+        // 图文（图集）为图片直链，由本进程直接 HTTP 下载
         let is_douyin = url.contains("douyin.com");
+        let mut images: Option<(String, Vec<MediaItem>)> = None;
         let (title, target, output_template) = if is_douyin {
             let outcome = crate::parsehub_probe::probe(&self.app, &url)?;
             let base = if outcome.name.is_empty() {
@@ -444,7 +449,13 @@ impl Downloader {
             } else {
                 sanitize_filename(&outcome.name)
             };
-            (outcome.title, outcome.video_url, format!("{base}.%(ext)s"))
+            match outcome.kind {
+                ProbeKind::Video(video_url) => (outcome.title, video_url, format!("{base}.%(ext)s")),
+                ProbeKind::Images(items) => {
+                    images = Some((base.clone(), items));
+                    (outcome.title, String::new(), String::new())
+                }
+            }
         } else {
             // 先探测标题（-J 只拿元数据，不下视频）
             let title = self.probe_title(&url)?;
@@ -456,6 +467,9 @@ impl Downloader {
         }
         if self.paused.lock().unwrap().contains(&id) {
             return Ok(());
+        }
+        if let Some((base, items)) = images {
+            return self.spawn_images(id, base, &items, &dir);
         }
 
         // 音视频分离的流（B站高清、Twitter 等）需要 ffmpeg 合并；
@@ -557,6 +571,165 @@ impl Downloader {
         })
     }
 
+    /// 抖音图文：图片直链不经 yt-dlp，本进程直接 HTTP 下载。
+    /// 命名对齐 ParseHub 图集约定：多图 `{序号:03d}_{名}.{ext}`，单图 `{名}.{ext}`。
+    /// 取消/暂停没有子进程可杀，靠文件间与分块读循环里的标志位检查落位；
+    /// 图片无断点续传，中断即丢弃 .part 重来。
+    fn spawn_images(&self, id: u64, base: String, items: &[MediaItem], dir: &str) -> Result<(), String> {
+        let agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_recv_body(Some(Duration::from_secs(30)))
+            .build()
+            .into();
+        let n = items.len();
+        let mut completed = 0usize;
+        for (i, item) in items.iter().enumerate() {
+            let stem = if n == 1 { base.clone() } else { format!("{:03}_{}", i + 1, base) };
+            let dest = std::path::Path::new(dir).join(format!("{stem}.{}", item.ext));
+            self.download_file(&agent, id, item, &dest, completed, n, false)?;
+            // 实况照片（LivePhoto）：静态图之外还有一段短视频轨
+            if let (Some(_vu), Some(ve)) = (&item.video_url, &item.video_ext) {
+                let vdest = std::path::Path::new(dir).join(format!("{stem}_video.{ve}"));
+                self.download_file(&agent, id, item, &vdest, completed, n, true)?;
+            }
+            completed += 1;
+        }
+        Ok(())
+    }
+
+    /// 下载单个媒体文件（主链接失败时依次尝试备用链接）。
+    /// `use_video_track`：取实况照片的 video_url/video_ext 而非静态图。
+    fn download_file(
+        &self,
+        agent: &ureq::Agent,
+        id: u64,
+        item: &MediaItem,
+        dest: &std::path::Path,
+        completed: usize,
+        total: usize,
+        use_video_track: bool,
+    ) -> Result<(), String> {
+        let url = if use_video_track {
+            item.video_url.clone().unwrap_or_default()
+        } else {
+            item.url.clone()
+        };
+        if url.is_empty() {
+            return Err("媒体直链为空".into());
+        }
+        let mut urls = vec![url.as_str()];
+        urls.extend(item.backup_urls.iter().map(String::as_str));
+
+        let mut last_err = String::new();
+        for url in urls {
+            if self.canceled.lock().unwrap().contains(&id) || self.paused.lock().unwrap().contains(&id) {
+                return Err("已中断".into());
+            }
+            match self.stream_file(agent, id, url, dest, completed, total) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    if self.canceled.lock().unwrap().contains(&id) || self.paused.lock().unwrap().contains(&id) {
+                        return Err("已中断".into());
+                    }
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    /// 流式落盘一个 URL。进度按「已完成文件数 + 当前文件字节比例」折算；
+    /// 成功后写回 file_path，供"打开文件/所在目录"定位。
+    fn stream_file(
+        &self,
+        agent: &ureq::Agent,
+        id: u64,
+        url: &str,
+        dest: &std::path::Path,
+        completed: usize,
+        total: usize,
+    ) -> Result<(), String> {
+        let resp = agent
+            .get(url)
+            .header("Referer", "https://www.douyin.com/")
+            .call()
+            .map_err(|e| format!("下载图片失败: {e}"))?;
+        let content_len: u64 = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+
+        let part = dest.with_extension(
+            format!(
+                "{}.part",
+                dest.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()
+            ),
+        );
+        let write = |mut file: std::fs::File| -> Result<(), String> {
+            let mut body = resp.into_body();
+            let mut reader = body.as_reader();
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut received: u64 = 0;
+            let mut last = Instant::now();
+            let mut last_bytes: u64 = 0;
+            let mut speed = String::new();
+            loop {
+                if self.canceled.lock().unwrap().contains(&id) || self.paused.lock().unwrap().contains(&id) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&part);
+                    return Err("已中断".into());
+                }
+                let n = reader.read(&mut buf).map_err(|e| format!("读取响应失败: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                file.write_all(&buf[..n]).map_err(|e| format!("写入文件失败: {e}"))?;
+                received += n as u64;
+                let elapsed = last.elapsed().as_secs_f64();
+                if elapsed >= 0.5 {
+                    speed = fmt_speed((received - last_bytes) as f64 / elapsed);
+                    last = Instant::now();
+                    last_bytes = received;
+                }
+                let frac = if content_len > 0 {
+                    received as f64 / content_len as f64
+                } else {
+                    0.0
+                };
+                self.update(id, |t| {
+                    t.progress = ((completed as f64 + frac) / total.max(1) as f64 * 100.0).min(100.0);
+                    t.speed = speed.clone();
+                });
+                self.emit_tasks();
+            }
+            if content_len > 0 && received < content_len {
+                return Err(format!("下载不完整（{received}/{content_len} 字节）"));
+            }
+            Ok(())
+        };
+
+        let result = std::fs::File::create(&part)
+            .map_err(|e| format!("创建文件失败: {e}"))
+            .and_then(write);
+        match result {
+            Ok(()) => {
+                if dest.exists() {
+                    let _ = std::fs::remove_file(dest);
+                }
+                std::fs::rename(&part, dest).map_err(|e| format!("重命名文件失败: {e}"))?;
+                self.update(id, |t| t.file_path = Some(dest.to_string_lossy().into_owned()));
+                self.persist();
+                Ok(())
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&part);
+                Err(e)
+            }
+        }
+    }
+
     fn probe_title(&self, url: &str) -> Result<String, String> {
         let out = new_command(&self.ytdlp)
             .args(["-J", "--no-playlist", "--no-warnings", "--socket-timeout", "30", url])
@@ -592,6 +765,18 @@ impl Downloader {
     fn emit_tasks(&self) {
         let _ = self.app.emit(EVENT, self.tasks());
     }
+}
+
+/// 字节/秒 → 人类可读速度（对齐 yt-dlp 进度行的样式）
+fn fmt_speed(bytes_per_sec: f64) -> String {
+    const UNITS: [&str; 5] = ["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"];
+    let mut v = bytes_per_sec.max(0.0);
+    let mut unit = 0usize;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    format!("{v:.2}{}", UNITS[unit])
 }
 
 fn last_stderr_line(stderr: &[u8]) -> String {
